@@ -5,6 +5,7 @@ import {testExecutionGate} from "./support/test-sandbox.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {pathToFileURL} from "node:url";
 import crypto from "node:crypto";
 // @ts-expect-error TS7016: atomic-json.mjs tip bildirimi yok (tamper testi için geçerli hash zinciri üretir)
 import {sha256 as sha256Untyped} from "../automation/lib/atomic-json.mjs";
@@ -180,6 +181,7 @@ describe("LANE-C run workspace archive + prune (default OFF; archive first, veri
   function addMission(c: MCtx): string {
     const m = c.store.createMission({tenantId: "tA", projectId: c.projectId, title: "Add feature", objective: "feature.txt must say ok", acceptanceCriteria: ["x"], riskLevel: "R1", createdBy: "FOUNDER_LOCAL"});
     for (const to of ["PREFLIGHT", "AUTHORIZED"] as const) c.store.transitionMission({tenantId: "tA"}, m.missionId, to, "test", "FOUNDER_LOCAL");
+    c.store.grantMissionAuthorization({tenantId: "tA"}, m.missionId, {maxRisk: "R1", maxRuns: 20, expiresAt: new Date(Date.now() + 6 * 86_400_000).toISOString()}, "FOUNDER_LOCAL"); // DSK-T0008 P-B: real-model runs need a scoped authorization
     return m.missionId;
   }
   function managedSetup(kind: "managed" | "external" = "managed"): MCtx {
@@ -554,14 +556,28 @@ describe("DSK-T0008 real-model run limits (20/day, 2 concurrent)", () => {
   const mission = (c: {store: WorkOsStore; projectId: string}) => {
     const m = c.store.createMission({tenantId: "tA", projectId: c.projectId, title: "Limits", objective: "limits", acceptanceCriteria: ["x"], riskLevel: "R1", createdBy: "FOUNDER_LOCAL"});
     for (const to of ["PREFLIGHT", "AUTHORIZED"] as const) c.store.transitionMission({tenantId: "tA"}, m.missionId, to, "test", "FOUNDER_LOCAL");
+    c.store.grantMissionAuthorization({tenantId: "tA"}, m.missionId, {maxRisk: "R1", maxRuns: 20, expiresAt: new Date(Date.now() + 6 * 86_400_000).toISOString()}, "FOUNDER_LOCAL"); // DSK-T0008 P-B: real-model runs need a scoped authorization
     return m.missionId;
   };
-  const pairOf = (kind: "FAKE" | "LOCAL_CLAUDE") => ({...new FakeExecutors({implement: () => ({files: {"f.txt": "x\n"}}), review: () => ({verdict: "CLEAN"})}).pair(), kind});
+  // LOCAL_CLAUDE-labelled test pair declared ISOLATED in the TEST provider (strict sandbox requires it; production LocalClaudeExecutors is NOT_ISOLATED)
+  const pairOf = (kind: "FAKE" | "LOCAL_CLAUDE") => ({...new FakeExecutors({implement: () => ({files: {"f.txt": "x\n"}}), review: () => ({verdict: "CLEAN"})}).pair(), kind, ...(kind === "LOCAL_CLAUDE" ? {isolation: {state: "ISOLATED" as const, providerId: "TEST_ONLY_HOST_PASSTHROUGH"}} : {})});
   const newRun = (c: ReturnType<typeof mkStore>) => { const p = pairOf("FAKE"); return c.store.createRun({tenantId: "tA", missionId: mission(c), executor: {implementer: p.implementer.identity, reviewer: p.reviewer.identity}, createdBy: "FOUNDER_LOCAL"}).runId; };
   const mkRunner = (c: ReturnType<typeof mkStore>, kind: "FAKE" | "LOCAL_CLAUDE", extra: Partial<RunnerOptions> = {}) => new MissionRunner({executionGate: testExecutionGate(), store: c.store, dataDir: c.dataDir,
     globalStopFile: path.join(tmp, "GLOBAL_STOP.json"), envPolicyFile: ENV_POLICY, executors: pairOf(kind) as never, maxStepsPerTick: 0, security: fakeSecurity(`${c.dataDir}-sec`).options, ...extra});
   // 20 runs started (first lease) today, then finished: they count for the day but hold no concurrency slot.
   const startedAndFinished = (c: ReturnType<typeof mkStore>, n: number) => { for (let i = 0; i < n; i++) { const id = newRun(c); const l = c.store.acquireRunLease(id, 60_000, "T"); c.store.transitionRun(id, l.leaseId, "FAILED", "t", "T"); } };
+
+  it("firstLeasedAt from the real store reaches the desktop usage count through the GET /v1/work-runs payload and the renderer mapper (#432 B1 contract)", async () => {
+    const c = mkStore(); startedAndFinished(c, 2); newRun(c); // 2 runs first leased today, 1 never leased
+    // GET /v1/work-runs returns {runs: store.listRuns(scope)} as JSON (apps/control-api/src/server.ts); the renderer maps that payload.
+    const payload = JSON.parse(JSON.stringify({runs: c.store.listRuns({tenantId: "tA"} as never)}));
+    const rend = path.join(REPO, "apps", "desktop", "renderer");
+    const q = await import(pathToFileURL(path.join(rend, "queue-core.js")).href), u = await import(pathToFileURL(path.join(rend, "usage-core.js")).href);
+    const mapped = q.mapQueueWorkRuns(payload);
+    expect(mapped.state).toBe("VERIFIED");
+    expect(mapped.runs.items.filter((r: {firstLeasedAt?: string}) => typeof r.firstLeasedAt === "string").length).toBe(2);
+    expect(u.buildUsage(mapped, {state: "VERIFIED", active: "LOCAL_CLAUDE"}, new Date())).toMatchObject({state: "VERIFIED", runsToday: 2});
+  });
 
   it("LOCAL_CLAUDE concurrency is capped at 2 even when configured higher (CONCURRENCY_LIMIT); FAKE keeps its configured value", async () => {
     const c = mkStore(), ids = [newRun(c), newRun(c), newRun(c)];
