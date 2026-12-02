@@ -27,6 +27,9 @@ import type {WorkspaceOwner} from "./writer-guard.js";
 import {redactSecrets, scanCommitMessagesForSecrets, scanDiffForSecrets} from "./secret-scan.js";
 // INT-R4: runProcess (REL-FX ana-makine test çalıştırıcısı) ARTIK kullanılmaz; yürütme yalnız execution-gate sağlayıcısı (gate.provider.run) üzerinden gider, ana makinede asla.
 import {assertIndependentExecutors} from "./executors.js";
+import {gitControlDigest} from "./builder-output.js";
+import {authorizationRefusal} from "./mission-authorization.js";
+import type {MissionAuthRefusal} from "./mission-authorization.js";
 import {ExecutionGate} from "./execution-gate.js";
 import {assertImplementerRole, assertRoleExecutes, bindingForFunction, taskLimitsFor} from "../agents/first-delivery-bindings.js";
 import {advanceAgent, agentTraceEnvelope, effectiveLimits, instantiateAgent} from "../agents/role-execution.js";
@@ -57,6 +60,7 @@ export interface RunnerOptions {
   // PAR-03: olay döngüsü gecikmesinin (p99, ms; çözünürlük payı düşülmüş) programatik kaynağı; tanımsız = perf_hooks monitorEventLoopDelay. Yalnız test enjeksiyonudur.
   loopDelayP99Ms?: () => number;
 }
+export type IsolationRefusal = "SANDBOX_REQUIRED" | "NOT_ISOLATED";
 // //TR: DSK-T0008 (Founder Q5): gerçek model (LOCAL_CLAUDE) koşuları için harcama sınırları; ileride Founder kararıyla yükseltilebilir. FAKE yürütücü etkilenmez. Eşzamanlılık yapılandırılan değerle en çok 2'ye kırpılır; günde (motorun yerel takvim günü) en çok 20 YENİ koşuya ilk lease verilir (zaten başlamış koşunun devri/kurtarması sayılmaz ve engellenmez). Sayı journal'dan türetilen firstLeasedAt ile hesaplanır.
 export const REAL_MODEL_LIMITS = Object.freeze({runsPerDay: 20, concurrentRuns: 2});
 export type RealModelLimit = "DAILY_LIMIT" | "CONCURRENCY_LIMIT";
@@ -250,8 +254,30 @@ export class MissionRunner {
 
   /** Effective concurrent-run limit (1..16), for the start audit: proves what the engine actually runs with. */
   get maxConcurrentRuns(): number { return this.o.maxConcurrentRuns; }
-  /** DSK-T0008: true when the executor pair runs a real model (LOCAL_CLAUDE): the real-model limits apply. */
+  /** DSK-T0008: true when the executor pair runs a real model (LOCAL_CLAUDE). */
   get realModel(): boolean { return this.o.executors.kind === "LOCAL_CLAUDE"; }
+  /** DSK-T0008 strict sandbox: null when real-model execution is allowed; otherwise SANDBOX_REQUIRED (no verified provider/self-test) or NOT_ISOLATED (the executor does not spawn the model inside that provider). A sandbox status alone never allows it. */
+  isolationRefusal(): IsolationRefusal | null {
+    if (!this.realModel) return null;
+    const g = this.o.executionGate.snapshot();
+    if (!g.ok || g.providerId === null) return "SANDBOX_REQUIRED";
+    const iso = this.o.executors.isolation;
+    return iso && iso.state === "ISOLATED" && iso.providerId === g.providerId ? null : "NOT_ISOLATED";
+  }
+  /** DSK-T0008 P-B: the scoped mission authorization decision for a real-model run (null = covered; FAKE never needs one). */
+  authRefusal(run: WorkRun): MissionAuthRefusal | null {
+    if (!this.realModel) return null;
+    const st = this.o.store, m = st.engineGetMission(run.missionId), a = st.engineGetMissionAuthorization(run.missionId);
+    if (!m) return "AUTH_MISSING";
+    const startedUnder = a ? st.engineListRuns().filter(r => r.missionId === run.missionId && typeof r.firstLeasedAt === "string" && Date.parse(r.firstLeasedAt) >= Date.parse(a.grantedAt)).length : 0;
+    return authorizationRefusal(a, m.riskLevel, this.o.now(), startedUnder, run.firstLeasedAt !== undefined);
+  }
+  /** DSK-T0008 P-B: the last authorization refusal that kept a run unleased in a claim pass (null when none). */
+  get lastAuthorization(): MissionAuthRefusal | null { return this.authHit; }
+  private authHit: MissionAuthRefusal | null = null;
+  /** DSK-T0008: the last isolation refusal that kept a run unleased in a claim pass (null when none). */
+  get lastIsolation(): IsolationRefusal | null { return this.isolationHit; }
+  private isolationHit: IsolationRefusal | null = null;
   /** DSK-T0008: the last real-model limit that deferred a new run in a claim pass (null when none). */
   get lastLimit(): RealModelLimit | null { return this.limitHit; }
   private limitHit: RealModelLimit | null = null;
@@ -269,6 +295,7 @@ export class MissionRunner {
     if (this.o.executors.kind === "LOCAL_CLAUDE") this.o.maxConcurrentRuns = Math.min(this.o.maxConcurrentRuns, REAL_MODEL_LIMITS.concurrentRuns);
     // SBX-GATE: yalnız gerçek bir ExecutionGate örneği kabul edilir; başka her değer (eksik, düz nesne) sağlayıcısız kapıdır (fail-closed).
     if (!(this.o.executionGate instanceof ExecutionGate)) this.o.executionGate = new ExecutionGate(null);
+    if (this.o.executors.kind === "LOCAL_CLAUDE") void this.o.executionGate.status().catch(() => null); // DSK-T0008: servis kipinde (pump) ilk geçişten önce öz-testi başlat
     // //TR: PAR-03 (RCA relfx-c3:200, Windows shard 1 #259/#261): her journal YAZISI kendisi olay döngüsünü bloklayan senkron, dayanıklı bir aralıktır (kilit dosyası + journal'ın tamamının yeniden okunup doğrulanması + iki snapshot yazımı + fsync'ler). Adım sınırında bir run bunları ARA VERMEDEN art arda yapar (kanıt -> CHECKPOINTING -> checkpoint -> yenileme -> sonraki adım RUNNING); yavaş diskte (Windows CI) bu zincir TTL - heartbeat aralığını aşar ve öbür, sağlıklı run'ın setInterval heartbeat'i hiç çalışamadan lease'i dolar: gerçek bir fence (sahte "kayıp"). span() ile aynı kural: runner'ın her run yazısından ÖNCE, heartbeat'i gecikmiş (son yenilemesi bir heartbeat periyodundan, TTL/3, eski) sahip olunan BÜTÜN lease'ler yenilenir; döngü akıyorsa heartbeat zaten yeniler ve kanca ek yazı üretmez. Fence kuralı değişmez: süresi dolmuş lease yine yenilenemez ve yazının kendisi fencedRun ile reddedilir.
     const store = this.o.store;
     this.o.store = new Proxy(store, {get: (t, p) => {
@@ -517,6 +544,8 @@ export class MissionRunner {
     if (this.busy) return {...rep, skipped: "BUSY"};
     this.busy = true;
     try {
+      // //TR: DSK-T0008: gerçek model yürütücüsünde talep geçişi (senkron) sandbox öz-testinin sonucunu görsün diye öz-test önce sonuçlandırılır; hata = kullanılamaz (snapshot fail-closed kalır).
+      if (this.realModel) await this.o.executionGate.status().catch(() => null);
       const drives = this.claimAndDrive(rep, false);
       if (drives === "LOCKED") return {...rep, skipped: "LOCKED"};
       await Promise.all(drives);
@@ -542,12 +571,17 @@ export class MissionRunner {
       // //TR: DSK-T0008: bugün ilk lease'i alınmış koşu sayısı (journal'dan); bu geçişte verilen her yeni lease sayıya eklenir.
       let startedToday = this.realModel ? runs.filter(r => typeof r.firstLeasedAt === "string" && sameLocalDay(r.firstLeasedAt, now)).length : 0;
       this.limitHit = null;
+      // //TR: DSK-T0008 sıkı sandbox: gerçek model yürütücüsü izole değilse hiçbir YENİ lease ve devralma yapılmaz; run QUEUED (ya da lease'i dolmuş haliyle) kalır.
+      const iso = this.isolationRefusal(); this.isolationHit = null; this.authHit = null;
       for (const run of runs) {
         if (this.owned.get(run.runId)?.drive) continue; // sürüşü süren run'a dokunulmaz: kendi heartbeat'i yönetir, kendi kendini devralma yok
         try {
           if (run.status === "CREATED" || run.status === "QUEUED") {
             if (stop) { this.cancelUnleased(run, stop); rep.cancelled.push(run.runId); continue; }
             // //TR: Sahiplik sınırı: sınır doluysa run'a lease ALINMAZ (sırasını beklerken lease'i yenilenmeden dolup sahte fence/recovery yaşamasın); QUEUED kalır, sonraki geçiş alır.
+            if (iso) { this.isolationHit = iso; rep.deferred.push(run.runId); continue; }
+            // //TR: DSK-T0008 P-B: canlı, mission'ı kapsayan ve hakkı tükenmemiş görev yetkisi yoksa lease alınmaz (mission AUTHORIZED olsa bile); run QUEUED kalır.
+            { const ar = this.authRefusal(run); if (ar) { this.authHit = ar; rep.deferred.push(run.runId); continue; } }
             if (full()) { if (this.realModel && this.owned.size >= this.o.maxConcurrentRuns) this.limitHit ??= "CONCURRENCY_LIMIT"; rep.deferred.push(run.runId); continue; }
             // //TR: DSK-T0008: günlük sınır yalnız HİÇ başlamamış koşuya uygulanır (yeniden kuyruğa alınan koşu firstLeasedAt taşır, sayılmış ve engellenmez); koşu QUEUED kalır, lease alınmaz.
             if (this.realModel && run.firstLeasedAt === undefined && startedToday >= REAL_MODEL_LIMITS.runsPerDay) { this.limitHit = "DAILY_LIMIT"; rep.deferred.push(run.runId); continue; }
@@ -556,6 +590,7 @@ export class MissionRunner {
             if (run.firstLeasedAt === undefined) startedToday += 1;
             this.own(run.runId, leased.leaseId!); rep.claimed.push(run.runId); fresh.add(run.runId);
           } else if (LEASED_RUN_STATUSES.includes(run.status) && run.leaseId && Date.parse(run.leaseExpiresAt ?? "") <= this.o.now()) {
+            if (iso) { this.isolationHit = iso; rep.deferred.push(run.runId); continue; }
             if (full()) { rep.deferred.push(run.runId); continue; }
             // Süresi dolmuş lease: crash/askıda kalma -> devral, RECOVERING (yeni leaseId eski sahibi fence eder).
             const taken = store.takeoverRunLease(run.runId, this.o.leaseTtlMs, this.o.actor);
@@ -825,6 +860,12 @@ export class MissionRunner {
   private authorizeTests(kind: ProjectExecutionKind): Promise<GateDecision> { return this.o.executionGate.authorize(kind); }
 
   private async performStep(run: WorkRun, leaseId: string, abort: () => boolean): Promise<Outcome> {
+    // //TR: DSK-T0008 sıkı sandbox: gerçek model adımından (IMPLEMENT, REVIEW) HEMEN ÖNCE izolasyon yeniden doğrulanır (devralma/kurtarma ve sandbox kaybı dahil); geçmezse model süreci başlatılmadan run BLOCKED olur.
+    if (this.realModel && (run.step === "IMPLEMENT" || run.step === "REVIEW")) {
+      const iso = this.isolationRefusal(); if (iso) return {kind: "BLOCK", reason: iso};
+      // //TR: DSK-T0008 P-B: yetki koşu sürerken geri alındıysa, süresi dolduysa ya da kapsam dışına çıktıysa model adımı başlamaz.
+      const ar = this.authRefusal(run); if (ar) return {kind: "BLOCK", reason: ar};
+    }
     switch (run.step) {
       case "WORKSPACE": return this.stepWorkspace(run, leaseId);
       case "IMPLEMENT": return this.stepImplement(run, leaseId, abort);
@@ -1137,8 +1178,11 @@ export class MissionRunner {
     const testExecution = this.testsNotExecuted(run) ? {executed: false as const, reason: "SANDBOX_UNAVAILABLE" as const} : undefined;
     // //TR: Rol atanmış run'da reviewer zaman aşımı = min(run varsayılanı, bağlı security-reviewer limiti); profil run varsayılanını yalnız SIKILAŞTIRIR. (maxFilesWritten 0 aşağıdaki untouched-clone kapısıdır; maxCycles 1 = bu adımda tek review geçişi.) Rolsüz run değişmez.
     const reviewTimeoutMs = reviewerProfile ? effectiveLimits(reviewerProfile.limits, {maxRemediations: this.o.maxRemediations, executorTimeoutMs: this.o.executorTimeoutMs}).executorTimeoutMs : this.o.executorTimeoutMs;
+    const gitBefore = gitControlDigest(clone); // #446 N10: the reviewed clone's .git is digested before the reviewer runs
     const r = await this.withChild(run, leaseId, onSpawn => reviewer.review(clone, {...this.missionSpec(run), ...(testSurface ? {testSurface} : {}), ...(testExecution ? {testExecution} : {})}, diff, {timeoutMs: reviewTimeoutMs, shouldAbort: abort, onSpawn, writerEnv: writerEnvFor(run.runId, leaseId), span: fn => this.span(fn)}));
-    const untouched = (await this.gitOk(clone, ["rev-parse", "HEAD"])) === run.headSha && (await this.gitOk(clone, ["status", "--porcelain", "--untracked-files=all"])) === "";
+    // //TR: #446 N10: .git özeti değiştiyse incelenen klonda HİÇBİR git komutu çalışmaz (yerleştirilmiş fsmonitor/hook/filtre yürütülemez); değişmediyse git yalnız sertleştirilmiş seçeneklerle çalışır.
+    const gitAfter = gitControlDigest(clone), HARD = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+    const untouched = gitBefore !== null && gitAfter === gitBefore && (await this.gitOk(clone, [...HARD, "rev-parse", "HEAD"])) === run.headSha && (await this.gitOk(clone, [...HARD, "status", "--porcelain", "--untracked-files=all"])) === "";
     const log = this.writeLog(run, "review", r.log);
     const limit = !r.valid && !r.aborted && !r.timedOut ? executorLimit(r.exitCode, r.log) : null;
     // INT-R4 kompozisyon: REVIEW kanıt notu SBX-8 anlambilimini birebir korur (çalışma alanı değişti -> REVIEW_CLONE_MUTATED; geçersiz -> REVIEW_INVALID <neden>), REL-FX provider kota/hız sınırı notunu (limitNote) ekler. Test yüzeyi reviewer'a ayrıca verilir (reviewer.review) ve VERIFY'de ayrı TEST_SURFACE kanıtı olarak kaydedilir; notta tekrarlanmaz.
