@@ -77,6 +77,9 @@ import {AnalysisFlow,NO_ANALYSIS_BUILDER,claudeAnalysisReadiness} from "../../..
 import {registerProductRunRoutes} from "./routes/product-run.js";
 // //TR: COORD korumalı paket 4a (LANE-C-linux-sandbox-provider v2): ücretsiz Linux unshare sağlayıcısı yalnız linux'ta ExecutionGate'e verilir; öz-test geçmezse kapı SANDBOX_UNAVAILABLE kalır (ana makinede yürütme yok).
 import {LinuxUnshareSandboxProvider} from "../../../core/agents/linux-unshare-sandbox.js";
+import {Wsl2SandboxProvider,defaultWslRunner,wslExe} from "../../../core/sandbox/wsl2-provider.js";
+import {installSandbox} from "../../../core/sandbox/wsl2-install.js";
+import {registerMissionAuthorizationRoutes} from "./routes/mission-authorization.js";
 import {bindingForFunction} from "../../../core/agents/first-delivery-bindings.js";
 // //TR: LANE-C: gövdede roleId yoksa run bağlı geliştirici rolüyle (first-delivery bağı) başlar; böylece runner rol kapısı ve AGENT_TRACE ürün akışında da çalışır. Açık roleId her zaman önceliklidir; uygun olmayan rol runner kapısında BLOCKED olur.
 const DEFAULT_RUN_ROLE_ID=bindingForFunction("developer").roleId;
@@ -84,7 +87,7 @@ const DEFAULT_RUN_ROLE_ID=bindingForFunction("developer").roleId;
 // //TR: B1: buildServer testlerin ve CLI başlatmanın ortak girişidir; varsayılanlar eski sabit davranışla aynıdır (127.0.0.1 bind, token/Host kontrolü), opts yalnızca test enjeksiyonu içindir.
 // //TR: B3a: executors yalnız programatik test enjeksiyonudur; gerçek adapter yalnız UASCO_WORKOS_EXECUTOR=local-claude ile seçilir. runner.enabled (veya UASCO_WORKOS_RUNNER=1) olmadan engine tick'i başlamaz.
 // //TR: PS-1A: controlRoot provenance/ayar kontrol köküdür (paketli: userData, geliştirme: repo); studio/executorSetup yalnız test enjeksiyonudur (sahte provenance yakalayıcı, CLI keşfi, dev-run zamanlamaları, ZIP sınırları).
-export interface BuildServerOptions{controlToken?:string;runtime?:string;port?:number;dataDir?:string;repoRoot?:string;tenantId?:string;orgId?:string;actor?:string;policyContext?:Partial<ActionPolicyContext>;logger?:boolean;executors?:ExecutorPair;runner?:{enabled?:boolean;intervalMs?:number}&Partial<Pick<RunnerOptions,"leaseTtlMs"|"maxRemediations"|"maxRetries"|"retryBackoffMs"|"testTimeoutMs"|"executorTimeoutMs"|"security"|"maxConcurrentRuns">>;
+export interface BuildServerOptions{controlToken?:string;runtime?:string;port?:number;dataDir?:string;repoRoot?:string;tenantId?:string;orgId?:string;actor?:string;policyContext?:Partial<ActionPolicyContext>;logger?:boolean;executors?:ExecutorPair;runner?:{enabled?:boolean;intervalMs?:number;startMode?:"AUTO"|"MANUAL"}&Partial<Pick<RunnerOptions,"leaseTtlMs"|"maxRemediations"|"maxRetries"|"retryBackoffMs"|"testTimeoutMs"|"executorTimeoutMs"|"security"|"maxConcurrentRuns">>;
   controlRoot?:string;studio?:{zipLimits?:Partial<ZipLimits>;devrun?:Partial<Pick<DevRunOptions,"startTimeOf"|"startWaitMs"|"graceMs"|"probeIntervalMs"|"stopPollMs"|"logRingBytes"|"logTailBytes"|"treeSnapshotMs">>};executorSetup?:Pick<ExecutorSetupOptions,"captureProvenance"|"findClaudeCli">;
   // //TR: SBX-GATE: sandbox yalnız programatik test enjeksiyonudur (testlerdeki sahte sağlayıcı); env/config/journal/API gövdesi/masaüstü ayarı sağlayıcı kaydedemez. Seçenek hiç verilmezse Linux'ta varsayılan LinuxUnshareSandboxProvider denenir; selfTest geçmeden hiçbir proje kodu yürütülmez (SANDBOX_UNAVAILABLE). Açıkça null/undefined verilirse sağlayıcı yoktur ve yürütme her zaman SANDBOX_UNAVAILABLE ile reddedilir.
   sandbox?:SandboxProvider|null;workosStoreOptions?:WorkOsStoreOptions}
@@ -281,23 +284,28 @@ registerAnalysisRoutes(app,{...laneDeps,analysisFlow:(stopped)=>{const c=getExec
 // //TR: COORD korumalı paket 4b (LANE-B-devrun-bridge B-RUN-1): ürün çalıştırma teslim kaydına bağlıdır (sandbox + tek port 127.0.0.1 köprüsü); getDevRuns aşağıda tanımlıdır ve istek anında tembel okunur. restart route'u yoktur.
 registerProductRunRoutes(app,{...laneDeps,devruns:()=>getDevRuns()});
 registerRoleStatusRoutes(app,{...laneDeps,repoRoot});
+// //TR: DSK-T0008 P-B (Founder onayı bekliyor): görev başı kapsamlı yetki rotaları (GET durum, POST ver, POST geri al); runner koşu almadan önce bu kaydı uygular.
+registerMissionAuthorizationRoutes(app,laneDeps);
 
 // //TR: B3a mission runner route'ları: aynı token hook'u ve aynı yazma kapısı sırası (GLOBAL_STOP 423 -> action-gateway 403 -> şema 400). Run'lar aynı Work OS journal'ındadır; eski /v1/runs route'larına dokunulmaz.
 const validWorkRunId=(x:unknown)=>typeof x==="string"&&/^run_[0-9a-f]{24}$/.test(x);
 let executorsCache:{pair:ExecutorPair|null;reason:string}|null=null;
 // //TR: PS-1A: açık env seçimi önceliklidir; yoksa veri dizinindeki kalıcı LOCAL_CLAUDE ayarı (yalnız geçerli provenance ile) kullanılır.
 function selectExecutors():{pair:ExecutorPair|null;reason:string}{
-  const env=executorsFromEnv(repoRoot,process.env,controlRoot,{profile:{forbiddenRoots:[getStore().dataDir]}});if(env.pair||env.reason!=="EXECUTOR_NOT_CONFIGURED")return env;
+  const env=executorsFromEnv(repoRoot,process.env,controlRoot,{profile:{forbiddenRoots:[getStore().dataDir]},isolationGate:executionGate});if(env.pair||env.reason!=="EXECUTOR_NOT_CONFIGURED")return env;
   const setup=getExecSetup();if(!setup.settingEnabled())return env;
   if(!setup.provenance().ok)return {pair:null,reason:"PROVENANCE_MISSING"};
   // INT-R3 D-M1-03: config/script'ler uygulama kökünden (repoRoot), provenance kontrol kökünden (paketli: userData) okunur.
-  try{return {pair:new LocalClaudeExecutors(repoRoot,controlRoot,{profile:{forbiddenRoots:[getStore().dataDir]}}).pair(),reason:"LOCAL_CLAUDE"}}catch{return {pair:null,reason:"EXECUTOR_CONFIG_INVALID"}}
+  // DSK-T0007: the same gate the runner uses; real-model processes start only through its verified provider (never on the host).
+  try{return {pair:new LocalClaudeExecutors(repoRoot,controlRoot,{profile:{forbiddenRoots:[getStore().dataDir]},isolationGate:executionGate}).pair(),reason:"LOCAL_CLAUDE"}}catch{return {pair:null,reason:"EXECUTOR_CONFIG_INVALID"}}
 }
 const getExecutors=()=>executorsCache??=opts.executors?{pair:opts.executors,reason:opts.executors.kind}:selectExecutors();
 let workRunner:MissionRunner|null=null;
 // //TR: SBX-GATE (FD-REL-1-REJECT-HOST-EXEC-2026-10-15): runner testleri ve Studio dev-run için tek karar noktası; sağlayıcı opts.sandbox (test) ile gelir.
 // //TR: COORD korumalı paket 4a (LANE-C-linux-sandbox-provider v2): opts.sandbox yoksa yalnız linux'ta LinuxUnshareSandboxProvider varsayılan seçenekleriyle kurulur (env/config/gövde sağlayıcı seçemez). Kurucu hata atarsa null döner (NO_VERIFIED_PROVIDER, sunucu açılışı çökmez); acceptUnenforcedProcessLimit bilerek VERİLMEZ, root gözetmende öz-test geçmez ve kapı SANDBOX_UNAVAILABLE kalır (fail-closed).
-const defaultSandboxProvider=():SandboxProvider|null=>{if(process.platform!=="linux")return null;try{return new LinuxUnshareSandboxProvider()}catch{return null}};
+// //TR: DSK-T0007 (Founder onayı bekliyor): win32'de ayrılmış UASCO-Sandbox WSL2 dağıtımı; konuk araç zinciri özetleri kurulumun yazdığı kontrol-kökü kaydından okunur (yoksa/bozuksa özet yok = öz-test GUEST_PIN_MISMATCH, fail-closed). Linux'ta mevcut sağlayıcı; diğer platformlarda yok.
+const wslPins=():{node:string;claude:string}|undefined=>{try{const j=JSON.parse(fs.readFileSync(path.join(controlRoot,".ai","runtime","WSL_SANDBOX.json"),"utf8"));return typeof j?.node==="string"&&/^[0-9a-f]{64}$/.test(j.node)&&typeof j?.claude==="string"&&/^[0-9a-f]{64}$/.test(j.claude)?{node:j.node,claude:j.claude}:undefined}catch{return undefined}};
+const defaultSandboxProvider=():SandboxProvider|null=>{try{if(process.platform==="linux")return new LinuxUnshareSandboxProvider();if(process.platform==="win32")return new Wsl2SandboxProvider({pins:wslPins,hostAppRoot:repoRoot,hostControlRoot:controlRoot});return null}catch{return null}};
 const executionGate=new ExecutionGate("sandbox" in opts?(opts.sandbox??null):defaultSandboxProvider());
 function getRunner(){
   if(workRunner)return workRunner;
@@ -308,10 +316,23 @@ function getRunner(){
   return workRunner;
 }
 const runnerEnabled=opts.runner?.enabled??process.env.UASCO_WORKOS_RUNNER==="1";
-if(runnerEnabled){
-  app.addHook("onReady",async()=>{try{const r=getRunner();if(r){r.start(opts.runner?.intervalMs??2000);audit("WORKOS_RUNNER_STARTED",{engineId:r.engineId,maxConcurrentRuns:r.maxConcurrentRuns,executor:getExecutors().reason})}else audit("WORKOS_RUNNER_NOT_STARTED",{reason:getExecutors().reason})}catch{audit("WORKOS_RUNNER_NOT_STARTED",{reason:"EXECUTOR_CONFIG_REFUSED"})}});
+// //TR: DSK-T0008 P-A: MANUAL kipte (kurulu uygulama) runner açılışta ve executor etkinleştirmesinde KENDİLİĞİNDEN başlamaz (PASSIVE); yalnız Founder'ın POST /v1/system/runner/start isteğiyle ve yürütücü hazırlığı tamken başlar. AUTO (varsayılan; geliştirme/test) davranışı değişmez.
+const runnerManual=opts.runner?.startMode==="MANUAL";
+let runnerRefusal:string|null=null,runnerStarted=false; // ACTIVE yalnız start() başarıyla döndükten sonra (örnek oluşup başlatma hata verirse ACTIVE uydurulmaz)
+const runnerState=():{state:"DISABLED"|"PASSIVE"|"ACTIVE"|"NOT_STARTED";startMode:"AUTO"|"MANUAL";reason:string|null;maxConcurrentRuns:number|null}=>({
+  state:!runnerEnabled?"DISABLED":runnerStarted?"ACTIVE":runnerManual&&runnerRefusal===null?"PASSIVE":"NOT_STARTED",startMode:runnerManual?"MANUAL":"AUTO",reason:runnerStarted?null:runnerRefusal,maxConcurrentRuns:runnerStarted&&workRunner?workRunner.maxConcurrentRuns:null});
+// //TR: Başlatma ön koşulu: etkin yürütücü LOCAL_CLAUDE ve implementer + reviewer hazırlığı (CLI, başlatıcı kanıtı, oturum) tam. Engel kodları sabittir; hiçbir model çağrılmaz.
+function runnerStartBlockers():string[]{
+  const ex=getExecutors();if(ex.reason!=="LOCAL_CLAUDE")return [`EXECUTOR_NOT_READY:${ex.reason}`];
+  const rd=getExecSetup().status().LOCAL_CLAUDE.readiness,b:string[]=[];
+  for(const role of ["implementer","reviewer"] as const){const x=rd[role];if(!x||x.ready!==true)b.push(`${role.toUpperCase()}_NOT_READY`)}
+  return b;
+}
+if(runnerEnabled&&!runnerManual){
+  app.addHook("onReady",async()=>{try{const r=getRunner();if(r){r.start(opts.runner?.intervalMs??2000);runnerStarted=true;audit("WORKOS_RUNNER_STARTED",{engineId:r.engineId,maxConcurrentRuns:r.maxConcurrentRuns,executor:getExecutors().reason})}else{runnerRefusal=getExecutors().reason;audit("WORKOS_RUNNER_NOT_STARTED",{reason:runnerRefusal})}}catch{runnerRefusal="EXECUTOR_CONFIG_REFUSED";audit("WORKOS_RUNNER_NOT_STARTED",{reason:runnerRefusal})}});
   app.addHook("onClose",async()=>{workRunner?.stop()});
 }
+if(runnerEnabled&&runnerManual)app.addHook("onClose",async()=>{workRunner?.stop()});
 app.post<{Params:{id:string}}>("/v1/missions/:id/runs",wos(async(req,reply)=>{
   if(!validMissionId(req.params.id))return reply.code(400).send({error:"INVALID_MISSION_ID"});
   const body=req.body??{};if(!workosWrite(reply,"workos.run.start",req.params.id,body,validateRunStart))return reply;
@@ -478,13 +499,40 @@ app.get<{Params:{id:string;exportId:string}}>("/v1/projects/:id/exports/:exportI
 // //TR: Executor kurulumu: durum okunur; etkinleştirme aynı yazma kapısından geçer, model çağrılmaz (provenance yakalama yalnız --version).
 // //TR: SBX-8 (D-SBX-11 b): implementer/reviewer UASCO Claude profillerinin durumu (READY/LOGIN_REQUIRED/REFUSED) ve Founder'ın kendisinin çalıştıracağı giriş komutu; UASCO yalnız kendi settings.json dosyasını yazar, kimlik bilgisi okumaz/kopyalamaz.
 const claudeProfiles=()=>{try{return ensureClaudeProfiles(controlRoot,{forbiddenRoots:[getStore().dataDir]})}catch{return {error:"CLAUDE_PROFILE_STATUS_UNAVAILABLE"}}};
-app.get("/v1/system/executors",wos(async()=>({executors:getExecSetup().status(),active:{reason:getExecutors().reason},sandbox:await executionGate.status(),claudeProfiles:claudeProfiles()})));
+app.get("/v1/system/executors",wos(async()=>({executors:getExecSetup().status(),active:{reason:getExecutors().reason},sandbox:await executionGate.status(),claudeProfiles:claudeProfiles(),runner:runnerState()})));
+// //TR: DSK-T0008 P-A: PASSIVE runner'ı başlatır (yalnız MANUAL kip). Aynı yazma kapısı (GLOBAL_STOP, politika, boş gövde); hazırlık tam değilse 409 ve engel kodları. Zaten çalışıyorsa idempotent.
+// //TR: DSK-T0007 (Founder onayı 2026-11-24): ayrılmış UASCO-Sandbox WSL2 dağıtımının kurulumu/yeniden doğrulanması (yalnız win32; tek uçuş). Kullanıcının dağıtımlarına dokunulmaz; dosyalar sabit özetlerle doğrulanır; başarıda sandbox kapısı öz-testi YENİDEN koşulur. Bu uç gerçek yürütmeyi açmaz: öz-test ve görev yetkisi yine gerekir.
+let sandboxInstall:{state:"IDLE"|"RUNNING"|"DONE"|"FAILED";step:string|null}={state:"IDLE",step:null};
+app.get("/v1/system/sandbox/install",wos(async()=>({supported:process.platform==="win32",...sandboxInstall})));
+app.post("/v1/system/sandbox/install",wos(async(req,reply)=>{
+  const body=req.body??{};if(!workosWrite(reply,"workos.system.sandbox.install","NONE",body,validateEmptyBody))return reply;
+  if(process.platform!=="win32")return reply.code(409).send({error:"SANDBOX_INSTALL_REFUSED",reason:"PLATFORM_NOT_WIN32"});
+  if(sandboxInstall.state==="RUNNING")return {...sandboxInstall};
+  sandboxInstall={state:"RUNNING",step:null};audit("WORKOS_SANDBOX_INSTALL_STARTED",{actor});
+  const local=process.env.LOCALAPPDATA??path.join(controlRoot,"..");
+  void installSandbox({appRoot:repoRoot,controlRoot,installDir:path.join(local,"UASCO","wsl","UASCO-Sandbox"),workDir:path.join(local,"UASCO","wsl","downloads")},
+    {runner:defaultWslRunner(wslExe()),download:async(url,dest)=>{const r=await fetch(url);if(!r.ok||!r.body)throw new Error("DOWNLOAD_FAILED");fs.writeFileSync(dest,Buffer.from(await r.arrayBuffer()))}})
+    .then(r=>{sandboxInstall=r.ok?{state:"DONE",step:null}:{state:"FAILED",step:r.step};audit(r.ok?"WORKOS_SANDBOX_INSTALLED":"WORKOS_SANDBOX_INSTALL_FAILED",{actor,step:r.ok?null:r.step});executionGate.reverify();void executionGate.status()},
+      ()=>{sandboxInstall={state:"FAILED",step:"INSTALL_ERROR"};audit("WORKOS_SANDBOX_INSTALL_FAILED",{actor,step:"INSTALL_ERROR"})});
+  return {...sandboxInstall};
+}));
+app.post("/v1/system/runner/start",wos(async(req,reply)=>{
+  const body=req.body??{};if(!workosWrite(reply,"workos.system.runner.start","NONE",body,validateEmptyBody))return reply;
+  if(!runnerEnabled||!runnerManual)return reply.code(409).send({error:"RUNNER_START_REFUSED",reason:"RUNNER_NOT_MANUAL",runner:runnerState()});
+  if(runnerStarted)return {runner:runnerState()};
+  const blockers=runnerStartBlockers();
+  if(blockers.length){audit("WORKOS_RUNNER_START_REFUSED",{actor,blockers});return reply.code(409).send({error:"RUNNER_START_REFUSED",reason:"EXECUTOR_NOT_READY",blockers,runner:runnerState()})}
+  try{const rn=getRunner();if(!rn){runnerRefusal=getExecutors().reason;return reply.code(409).send({error:"RUNNER_START_REFUSED",reason:runnerRefusal,runner:runnerState()})}
+    rn.start(opts.runner?.intervalMs??2000);runnerStarted=true;runnerRefusal=null;audit("WORKOS_RUNNER_STARTED",{actor,engineId:rn.engineId,maxConcurrentRuns:rn.maxConcurrentRuns,executor:getExecutors().reason,startMode:"MANUAL"})}
+  catch{runnerRefusal="EXECUTOR_CONFIG_REFUSED";audit("WORKOS_RUNNER_NOT_STARTED",{reason:runnerRefusal});return reply.code(409).send({error:"RUNNER_START_REFUSED",reason:runnerRefusal,runner:runnerState()})}
+  return {runner:runnerState()};
+}));
 app.post("/v1/system/executors/local-claude/enable",wos(async(req,reply)=>{
   const body=req.body??{};if(!workosWrite(reply,"workos.system.executor.enable","NONE",body,validateEmptyBody))return reply;
   const r=await getExecSetup().enableLocalClaude(actor);
   if(!r.ok){audit("WORKOS_EXECUTOR_ENABLE_REFUSED",{actor,executor:"LOCAL_CLAUDE",reason:r.reason});return reply.code(409).send({error:"EXECUTOR_ENABLE_REFUSED",reason:r.reason,executors:r.status})}
   executorsCache=null;
-  if(runnerEnabled&&!workRunner){try{const rn=getRunner();if(rn){rn.start(opts.runner?.intervalMs??2000);audit("WORKOS_RUNNER_STARTED",{engineId:rn.engineId,maxConcurrentRuns:rn.maxConcurrentRuns,executor:getExecutors().reason})}}catch{audit("WORKOS_RUNNER_NOT_STARTED",{reason:"EXECUTOR_CONFIG_REFUSED"})}}
+  if(runnerEnabled&&!runnerManual&&!workRunner){try{const rn=getRunner();if(rn){rn.start(opts.runner?.intervalMs??2000);runnerStarted=true;runnerRefusal=null;audit("WORKOS_RUNNER_STARTED",{engineId:rn.engineId,maxConcurrentRuns:rn.maxConcurrentRuns,executor:getExecutors().reason})}}catch{audit("WORKOS_RUNNER_NOT_STARTED",{reason:"EXECUTOR_CONFIG_REFUSED"})}}
   audit("WORKOS_EXECUTOR_ENABLED",{actor,executor:"LOCAL_CLAUDE",source:"SETTING"});
   return {executors:r.status,active:{reason:getExecutors().reason}};
 }));
