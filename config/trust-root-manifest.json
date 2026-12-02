@@ -70,7 +70,7 @@
     },
     {
       "path": "apps/desktop/main.mjs",
-      "sha256": "8881cc82d09a1fc5883812c1e863f2a26c617820259553d468cdf2e75f285971"
+      "sha256": "5d5da603bf3110d069f23110bf1fb6fde6d5a3c858f211691a8e46eae4e3b7fa"
     },
     {
       "path": "apps/desktop/preload.mjs",
